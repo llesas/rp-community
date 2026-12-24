@@ -99,7 +99,7 @@ export const LANGUAGES = {
     ko: '전부 한국어. 영미권 익명 게시판 글을 맛깔나게 옮긴 느낌으로 쓴다. ㅋㅋ, ㅠㅠ, 음슴체 같은 한국 커뮤 말투와 직역투는 금지. OP, Spotted, EDIT, PSA는 영어 그대로 둔다.',
 };
 
-const COMMENT_FORMAT = '한 줄에 "닉네임 | 댓글" 하나. 답글은 그 댓글 바로 아랫줄에 "-> 닉네임 | 답글". 글쓴이는 OP로 쓴다.';
+const COMMENT_FORMAT = '한 줄에 "닉네임 | 댓글" 하나. 답글은 그 댓글 바로 아랫줄에 "-> 닉네임 | 답글", 글쓴이가 쓴 답글은 "-> OP | 답글".';
 
 // 매번 통째로 보내는 글이라 짧게 유지한다.
 export const DEFAULT_TEMPLATE = `익명 게시판 "{{board}}"에 서로 다른 학생들이 올린 글을 쓴다.
@@ -253,6 +253,14 @@ export function buildPrompt(template, { slots, history, comments, ...values }) {
 const field = (block, name) =>
     block.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i'))?.[1].trim() ?? '';
 
+/** 모델이 "OP | OP | 내용"처럼 이름을 두 번 쓴 것을 정리한다. */
+export function splitSpeaker(author, text) {
+    const m = text.match(/^([^|\n]{1,40}?)\s*\|\s*(\S[\s\S]*)$/);
+    const again = m?.[1].trim().toLowerCase();
+    if (!m || !(again === 'op' || again === author.toLowerCase())) return { author, text };
+    return { author: /^(닉네임|답글|댓글)$/.test(author) ? m[1].trim() : author, text: m[2] };
+}
+
 /** 댓글 줄을 읽는다. "->"로 시작하는 줄은 바로 위 댓글의 답글로 묶는다. */
 export function parseComments(text) {
     const out = [];
@@ -262,7 +270,7 @@ export function parseComments(text) {
         const body = line.replace(/^(?:-+>|→|↳|└|ㄴ|>)\s*/, '');
         const i = body.indexOf('|');
         if (i < 1 || !body.slice(i + 1).trim()) continue;
-        const cm = { author: body.slice(0, i).trim() || '익명', text: body.slice(i + 1).trim(), replies: [] };
+        const cm = { ...splitSpeaker(body.slice(0, i).trim(), body.slice(i + 1).trim()), replies: [] };
         if (isReply && out.length) out.at(-1).replies.push(cm);
         else out.push(cm);
     }
@@ -291,6 +299,52 @@ export function parsePosts(text) {
             comments: parseComments(commentBlock(block)),
         };
     }).filter(p => p.title && p.body);
+}
+
+const DATE_LINE = /\d{4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}|\d{1,2}\s*월\s*\d{1,2}\s*일|\bday\s*\d+\b|\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.?\s+\d{1,2}(?:st|nd|rd|th)?\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b/i;
+
+/** 상태창의 날짜는 채팅을 줄이는 과정에서 빠질 수 있어, 날짜가 적힌 마지막 줄을 따로 찾는다. */
+export function findDateClue(messages, lookback = 30) {
+    const list = messages.filter(m => !m.is_system && m.mes).slice(-lookback).reverse();
+    for (const [ago, m] of list.entries()) {
+        const lines = m.mes.replace(/<(think(?:ing)?|style|script)\b[\s\S]*?<\/\1>/gi, '').replace(/<[^>]*>/g, ' ').split('\n');
+        const line = lines.findLast(l => DATE_LINE.test(l));
+        if (line) {
+            const at = Math.max(0, line.search(DATE_LINE) - 20);
+            return `"${line.slice(at, at + 80).trim()}" (${ago ? `${ago}개 전 메시지` : '마지막 메시지'})`;
+        }
+    }
+    return '';
+}
+
+/** 직접 고친 프롬프트에서도 작동하도록 프롬프트 끝에 따로 붙인다. */
+export const dayTask = (previous, clue) => `
+
+[RP 날짜]
+지난번 기록: ${previous || '없음'}
+날짜 단서: ${clue || '없음'}
+글보다 먼저 맨 첫 줄에 <day changed="yes 또는 no">날짜</day>를 출력한다. [최근 이야기]의 마지막 장면이 며칠인지 짧게 적는다(예: 6월 12일). 회상이나 약속에 나온 날짜는 무시한다. 날짜를 알 수 없으면 Day 1부터 세고 밤이 지나 다음 날이 되었을 때만 늘린다. 지난번 기록과 같은 날이면 그 표기를 그대로 적고 no, 다른 날이 되었으면 yes. 확실하지 않으면 no.`;
+
+/** 날이 확실히 바뀐 경우에만 changed가 true다. */
+export function parseDay(text, previous) {
+    const m = stripThinking(text).match(/<day\b([^>]*)>([^<]{1,60})<\/day>/i);
+    const day = m?.[2].trim() ?? '';
+    if (!day) return { day: previous || '', changed: false };
+    if (!previous) return { day, changed: false };
+    const plain = x => x.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const changed = /changed\s*=\s*["']?yes\b/i.test(m[1]) && plain(day) !== plain(previous);
+    return { day: changed ? day : previous, changed };
+}
+
+/** 날이 바뀌면 스크랩한 글만 남기고 지난 글로 표시한다. 스크랩을 푼 지난 글도 이때 지운다. */
+export function keepPosts(posts, { day, changed }, max) {
+    const kept = posts.filter(p => p.scrapped || !(changed || p.past));
+    for (const p of kept) {
+        if (changed) p.past = true;
+        else if (!p.past) p.day ??= day;
+    }
+    let room = max;
+    return kept.filter(p => p.scrapped || room-- > 0);
 }
 
 const STOPWORDS = new Set(('the and for that this with was were are but not you your his her him she they them their its has have had '

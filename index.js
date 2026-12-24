@@ -1,7 +1,7 @@
 import { METADATA_KEY, selected_world_info, world_info } from '../../../world-info.js';
 import {
     DEFAULT_CONCEPT, DEFAULT_TEMPLATE, LANGUAGES, REACTION_TEMPLATE, buildChatLog, buildPrompt, isDuplicate, makeSlots,
-    OLD_CONCEPT_HEAD, clip, parsePosts, parseReaction, pickLore, replyTask,
+    OLD_CONCEPT_HEAD, clip, dayTask, findDateClue, keepPosts, parseDay, parsePosts, parseReaction, pickLore, replyTask, splitSpeaker,
 } from './core.js';
 
 const KEY = 'rp_community';
@@ -217,7 +217,8 @@ async function generatePosts() {
         const { posts: oldPosts, history } = getData();
         const common = { ...await getPromptContext(c, s), comments: s.comments };
         const slots = makeSlots(history, s.count, { user: s.userCount, rp: s.rpCount });
-        const prompt = buildPrompt(s.template || DEFAULT_TEMPLATE, { ...common, slots, history: history.slice(-PROMPT_HISTORY) });
+        const prompt = buildPrompt(s.template || DEFAULT_TEMPLATE, { ...common, slots, history: history.slice(-PROMPT_HISTORY) })
+            + dayTask(getData().day, findDateClue(c.chat));
         const text = await request(prompt, s);
         const parsed = parsePosts(text);
         if (!parsed.length) {
@@ -248,12 +249,18 @@ async function generatePosts() {
 
         const data = getData(true);
         accepted.sort((a, b) => b.time - a.time);
-        data.posts = [...accepted, ...data.posts].slice(0, MAX_POSTS);
+        const today = parseDay(text, data.day);
+        const before = data.posts.length;
+        const kept = keepPosts(data.posts, today, MAX_POSTS - accepted.length);
+        const removed = before - kept.length;
+        data.day = today.day;
+        data.posts = [...accepted.map(p => ({ ...p, day: today.day })), ...kept];
         data.history = [...data.history, ...accepted.map(({ title, gist, topic, format, writer }) =>
             ({ title, gist, topic, format, writer }))].slice(-MAX_HISTORY);
         await ctx().saveMetadata();
         const note = dropped ? ` (중복 ${dropped}개 걸러냄)` : '';
-        toastr.success([`새 글 ${accepted.length}개${note}`, await describeUsage(prompt, text)].filter(Boolean).join(' · '), s.board);
+        const cleaned = removed ? `지난 글 ${removed}개 정리` : '';
+        toastr.success([`새 글 ${accepted.length}개${note}`, cleaned, await describeUsage(prompt, text)].filter(Boolean).join(' · '), s.board);
     } catch (e) {
         console.error('[DK Spotted]', e);
         toastr.error(e?.message || String(e), 'DK Spotted');
@@ -378,6 +385,7 @@ function renderRow(post) {
     if (counts.childNodes.length) meta.append(counts);
     meta.append(el('span', '', formatTime(post.time)), el('span', '', postName(post)));
     if (post.tag) meta.append(el('span', '', post.tag));
+    if (view.scraps && post.day) meta.append(el('span', '', post.day));
     row.append(el('div', 'rpc-row-title', post.title), el('div', 'rpc-row-body', post.body), meta);
     row.addEventListener('click', () => openPost(post.id));
     return row;
@@ -393,17 +401,28 @@ function renderList(posts) {
     const header = renderHeader({
         back: closeBoard, backLabel: '닫기', actions: [search],
         menu: [
-            [view.scraps ? '전체 글 보기' : '스크랩한 글만 보기', () => { view.scraps = !view.scraps; renderFeed(0); }],
+            ['스크랩 빼고 비우기', clearUnscrapped],
             ['전체 비우기', clearAll],
         ],
     });
 
+    const today = getData().day;
+    const tabs = el('div', 'rpc-tabs');
+    for (const [scraps, label] of [[false, today ? `오늘 글 · ${today}` : '오늘 글'], [true, `스크랩 ${posts.filter(p => p.scrapped).length}`]]) {
+        const tab = el('button', view.scraps === scraps ? 'rpc-on' : '', label);
+        tab.type = 'button';
+        tab.setAttribute('aria-pressed', view.scraps === scraps);
+        tab.addEventListener('click', () => { Object.assign(view, { scraps, menu: false }); renderFeed(0); });
+        tabs.append(tab);
+    }
+
+    const pool = posts.filter(p => view.scraps ? p.scrapped : !p.past);
     const scroll = el('div', 'rpc-scroll');
     const rows = el('div');
     const fillRows = () => {
         const q = (view.search ?? '').trim().toLowerCase();
-        const shown = posts.filter(p => (!view.scraps || p.scrapped) && (!q || `${p.title}\n${p.body}`.toLowerCase().includes(q)));
-        const empty = posts.length ? '해당하는 글이 없어요.' : '아직 글이 없어요.\n아래 버튼을 누르면 지금 RP에 맞춰 글이 올라와요.';
+        const shown = pool.filter(p => (!q || `${p.title}\n${p.body}`.toLowerCase().includes(q)));
+        const empty = pool.length ? '해당하는 글이 없어요.' : view.scraps ? '스크랩한 글이 없어요.\n글을 열고 스크랩을 누르면 날이 바뀌어도 여기 남아요.' : '아직 글이 없어요.\n아래 버튼을 누르면 지금 RP에 맞춰 글이 올라와요.';
         rows.replaceChildren(...(shown.length ? shown.map(renderRow) : [el('p', 'rpc-empty', empty)]));
     };
     if (view.search !== null) {
@@ -414,7 +433,7 @@ function renderList(posts) {
         input.addEventListener('input', () => { view.search = input.value; fillRows(); });
         scroll.append(input);
     }
-    const hot = posts.filter(p => likeCount(p) >= 10).sort((a, b) => likeCount(b) - likeCount(a)).slice(0, 3);
+    const hot = pool.filter(p => likeCount(p) >= 10).sort((a, b) => likeCount(b) - likeCount(a)).slice(0, 3);
     if (hot.length && view.search === null && !view.scraps) {
         const strip = el('div', 'rpc-hot');
         const mark = el('span', 'rpc-hot-icon');
@@ -429,6 +448,7 @@ function renderList(posts) {
     }
     fillRows();
     scroll.append(rows);
+    if (view.scraps) return [header, tabs, scroll];
 
     const dock = el('div', 'rpc-dock');
     const load = el('button');
@@ -437,7 +457,7 @@ function renderList(posts) {
     load.append(icon(busy ? 'spinner' : 'rotate', busy ? 'fa-spin' : ''), busy ? '불러오는 중…' : '새 글 불러오기');
     load.addEventListener('click', generatePosts);
     dock.append(load);
-    return [header, scroll, dock];
+    return [header, tabs, scroll, dock];
 }
 
 /** parent가 있으면 그 댓글에 달린 답글이다. */
@@ -574,10 +594,21 @@ function renderFeed(scrollTop) {
     }
 }
 
+async function clearUnscrapped() {
+    renderFeed();
+    const c = ctx();
+    const ok = await c.callGenericPopup('스크랩한 글만 남기고 모두 지울까요?', c.POPUP_TYPE.CONFIRM);
+    if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
+    const data = getData();
+    data.posts = data.posts.filter(p => p.scrapped);
+    renderFeed(0);
+    await saveMeta();
+}
+
 async function clearAll() {
     renderFeed();
     const c = ctx();
-    const ok = await c.callGenericPopup('이 채팅의 글과 중복 방지 기록을 모두 지울까요?', c.POPUP_TYPE.CONFIRM);
+    const ok = await c.callGenericPopup('스크랩한 글까지 포함해서 이 채팅의 글과 중복 방지 기록을 모두 지울까요?', c.POPUP_TYPE.CONFIRM);
     if (ok !== c.POPUP_RESULT.AFFIRMATIVE) return;
     delete ctx().chatMetadata[KEY];
     renderFeed(0);
@@ -592,6 +623,10 @@ async function openBoard() {
     if (feedEl) return;
     const c = ctx();
     Object.assign(view, { postId: null, menu: false, search: null, scraps: false, draft: '', replyTo: null });
+    // 0.8까지 "OP | 내용"으로 저장된 댓글을 고친다.
+    for (const cm of getData().posts.flatMap(allComments)) {
+        if (!cm.mine) Object.assign(cm, splitSpeaker(cm.author, cm.text));
+    }
     feedEl = el('div', 'rpc-app');
     feedEl.tabIndex = -1;
     feedEl.autofocus = true; // 열 때 뒤로가기 버튼에 포커스 테두리가 생기지 않게 한다

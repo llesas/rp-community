@@ -39,6 +39,11 @@
 .rpc-app .rpc-menu button { padding: 11px 16px; text-align: left; }
 .rpc-app .rpc-menu button:hover { background: var(--rpc-fill); }
 
+.rpc-tabs { display: flex; flex: none; padding: 0 20px; border-bottom: 1px solid var(--rpc-line); }
+.rpc-app .rpc-tabs button { flex: 1; min-width: 0; padding: 9px 6px 10px; border-bottom: 2px solid transparent; color: var(--rpc-sub); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rpc-app .rpc-tabs button.rpc-on { border-bottom-color: var(--rpc-like); color: var(--rpc-ink); font-weight: 700; }
+.rpc-tabs + .rpc-scroll { padding-top: 10px; }
+
 .rpc-app input.rpc-search { display: block; width: calc(100% - 32px); margin: 4px 16px 12px; padding: 10px 14px; border: 0; border-radius: 12px; background: var(--rpc-fill); color: var(--rpc-ink); font: inherit; font-size: 16px; }
 .rpc-hot { display: flex; align-items: center; gap: 8px; padding: 6px 20px 14px; overflow-x: auto; border-bottom: 1px solid var(--rpc-line); scrollbar-width: none; }
 .rpc-hot-icon { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: var(--rpc-fill); font-size: 13px; }
