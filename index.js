@@ -1,17 +1,19 @@
+import { METADATA_KEY, selected_world_info, world_info } from '../../../world-info.js';
 import {
     DEFAULT_CONCEPT, DEFAULT_TEMPLATE, LANGUAGES, REACTION_TEMPLATE, buildChatLog, buildPrompt, isDuplicate, makeSlots,
-    parsePosts, parseReaction, replyTask,
+    OLD_CONCEPT_HEAD, clip, parsePosts, parseReaction, pickLore, replyTask,
 } from './core.js';
 
 const KEY = 'rp_community';
 const MAX_POSTS = 150;      // 채팅마다 보관하는 글 수
 const MAX_HISTORY = 200;    // 중복 검사용 기록 수 (글을 지워도 남는다)
-const PROMPT_HISTORY = 60;  // 그중 프롬프트에 넣는 수
-const CHAT_CHARS = 24000;
+const PROMPT_HISTORY = 25;  // 그중 프롬프트에 넣는 수
+// 요청 한 번에 보내는 글자 수 한도. 비용을 정하는 값이다.
+const LIMITS = { chat: 5000, message: 1200, character: 1200, persona: 1000, scenario: 400, lore: 2500 };
 
 const DEFAULTS = {
-    board: 'DK Spotted', subtitle: 'DK University', emojis: '🐱🐶🦊🐰🐻🐼🐸🦉🐥🦝🐺🦌', nicknames: false, reactions: true, concept: DEFAULT_CONCEPT, language: 'en', lorebook: 'auto', count: 7, userCount: 2, rpCount: 3, comments: 3,
-    messages: 20, maxTokens: 8000, profile: '', template: '',
+    board: 'DK Spotted', subtitle: 'DK University', emojis: '🐱🐶🦊🐰🐻🐼🐸🦉🐥🦝🐺🦌', nicknames: false, reactions: true, concept: DEFAULT_CONCEPT, language: 'en', lorebookMode: 'auto', lorebooks: [], saveThinking: true, count: 7, userCount: 2, rpCount: 3, comments: 3,
+    messages: 8, maxTokens: 8000, profile: '', template: '',
 };
 
 const ctx = () => SillyTavern.getContext();
@@ -33,7 +35,15 @@ function settings() {
         delete saved.userCount;
         delete saved.rpCount;
     }
-    all[KEY] = { ...DEFAULTS, ...saved, ratioVersion: 1 };
+    // 0.7까지의 값을 절약형 기본값으로 한 번만 바꾼다. 직접 바꾼 값은 그대로 둔다.
+    if (!saved.costVersion) {
+        if (saved.messages === 20) delete saved.messages;
+        if (saved.concept?.startsWith(OLD_CONCEPT_HEAD)) delete saved.concept;
+        if (saved.lorebook && saved.lorebook !== 'auto') Object.assign(saved, { lorebookMode: 'pick', lorebooks: [saved.lorebook] });
+        if (saved.lorebook === '') saved.lorebookMode = 'off';
+        delete saved.lorebook;
+    }
+    all[KEY] = { ...DEFAULTS, ...saved, ratioVersion: 1, costVersion: 1 };
     return all[KEY];
 }
 
@@ -54,39 +64,40 @@ function el(tag, className = '', text = '') {
 
 const lorebookNames = () => ctx().getWorldInfoNames?.() ?? [];
 
-/** 고른 로어북은 키워드와 상관없이 켜져 있는 항목을 전부 읽는다. */
-async function getFullLorebook(c, choice) {
-    const name = choice === 'auto' ? lorebookNames().find(n => /dku/i.test(n)) : choice;
-    if (!name) return [];
-    const book = await c.loadWorldInfo(name);
-    if (!book?.entries) {
-        toastr.warning(`로어북 "${name}"을 읽지 못해 빼고 진행해요.`, 'DK Spotted');
-        return [];
-    }
-    return Object.values(book.entries).filter(e => !e.disable && e.content?.trim())
-        .sort((a, b) => a.order - b.order).map(e => c.substituteParams(e.content).trim());
+/** 이 채팅에 연결된 로어북: 채팅, 캐릭터, 페르소나, 전체 적용 */
+function linkedLorebooks(c) {
+    const character = c.characters?.[c.characterId];
+    const file = character?.avatar?.replace(/\.[^/.]+$/, '');
+    const names = [
+        c.chatMetadata?.[METADATA_KEY], character?.data?.extensions?.world,
+        ...(world_info.charLore?.find(x => x.name === file)?.extraBooks ?? []),
+        c.powerUserSettings?.persona_description_lorebook, ...selected_world_info,
+    ];
+    const known = lorebookNames();
+    return [...new Set(names)].filter(n => n && (!known.length || known.includes(n)));
 }
 
-async function getWorld(c, lorebook) {
+function activeLorebooks(c, s) {
+    if (s.lorebookMode === 'off') return [];
+    return s.lorebookMode === 'pick' ? s.lorebooks : linkedLorebooks(c);
+}
+
+async function getLore(c, s, scanText) {
+    const books = await Promise.all(activeLorebooks(c, s).map(name => c.loadWorldInfo(name).catch(() => null)));
+    const entries = books.flatMap(b => Object.values(b?.entries ?? {}));
+    return pickLore(entries, scanText, LIMITS.lore, s.lorebookMode === 'pick')
+        // 변수를 바꾸는 매크로는 실제 채팅에 영향을 주므로 뺀다.
+        .map(x => c.substituteParams(x.replace(/\{\{(?:set|add|inc|dec|delete)\w*var[^}]*\}\}/gi, '')).trim())
+        .filter(Boolean).join('\n\n');
+}
+
+async function getWorld(c, s, chat) {
     const f = c.getCharacterCardFields();
-    let lore = '';
-    try {
-        const scan = c.chat.filter(m => !m.is_system && m.mes).map(m => `${m.name}: ${m.mes}`).reverse();
-        // 네 번째 인자는 카드 설명 등으로도 로어북 키워드를 찾게 해 준다.
-        lore = (await c.getWorldInfoPrompt(scan, c.maxContext, true, {
-            personaDescription: f.persona, characterDescription: f.description, characterPersonality: f.personality,
-            characterDepthPrompt: f.charDepthPrompt, scenario: f.scenario, creatorNotes: f.creatorNotes, trigger: 'quiet',
-        })).worldInfoString;
-    } catch (e) {
-        console.warn('[DK Spotted] 로어북을 읽지 못해 빼고 진행합니다.', e);
-    }
-    const full = await getFullLorebook(c, lorebook);
-    for (const entry of full) lore = lore.replace(entry, () => ''); // 키워드로도 켜진 항목이 두 번 들어가지 않게
-    lore = [...full, lore.trim()].filter(Boolean).join('\n\n');
+    const lore = await getLore(c, s, `${c.name1} ${c.name2}\n${chat}`);
     return [
-        [`${c.name2} 설명`, f.description], ['성격', f.personality], ['시나리오', f.scenario],
-        [`${c.name1} 설명`, f.persona], ['로어북', lore],
-    ].filter(([, v]) => v?.trim()).map(([k, v]) => `## ${k}\n${v.trim()}`).join('\n\n');
+        [c.name2, clip([f.description, f.personality].filter(Boolean).join('\n'), LIMITS.character)],
+        ['시나리오', clip(f.scenario, LIMITS.scenario)], [c.name1, clip(f.persona, LIMITS.persona)], ['설정', lore],
+    ].filter(([, v]) => v).map(([k, v]) => `## ${k}\n${v}`).join('\n\n');
 }
 
 // 요청이 겹치면 응답 길이 설정이 서로 섞일 수 있어 한 번에 하나씩 보낸다.
@@ -98,11 +109,28 @@ function request(prompt, s) {
 }
 
 async function getPromptContext(c, s) {
-    return {
-        board: s.board, concept: s.concept, user: c.name1, char: c.name2,
-        world: await getWorld(c, s.lorebook), language: LANGUAGES[s.language] ?? LANGUAGES.en,
-        chat: buildChatLog(c.chat, s.messages, CHAT_CHARS),
-    };
+    const chat = buildChatLog(c.chat, s.messages, LIMITS.chat, LIMITS.message);
+    return { ...boardContext(s), user: c.name1, char: c.name2, world: await getWorld(c, s, chat), chat };
+}
+
+const boardContext = s => ({ board: s.board, concept: s.concept, language: LANGUAGES[s.language] ?? LANGUAGES.en });
+
+/** 보내고 받은 글로 센 어림값. 모델이 속으로 생각한 양은 알 수 없다. */
+async function describeUsage(prompt, reply) {
+    try {
+        const c = ctx();
+        const [sent, got] = await Promise.all([c.getTokenCountAsync(prompt), c.getTokenCountAsync(reply)]);
+        return `보냄 약 ${sent.toLocaleString()} · 받음 약 ${got.toLocaleString()}토큰`;
+    } catch {
+        return '';
+    }
+}
+
+/** 생각 줄이기를 지원하는 것을 확인한 연결에만 옵션을 붙인다. */
+function thinkingOverride(c, s) {
+    const api = c.extensionSettings.connectionManager?.profiles?.find(p => p.id === s.profile)?.api;
+    const google = ['vertexai', 'makersuite', 'google'].includes(api);
+    return s.saveThinking && google ? { reasoning_effort: 'min', include_reasoning: false } : {};
 }
 
 async function sendPrompt(prompt, s) {
@@ -110,7 +138,7 @@ async function sendPrompt(prompt, s) {
     if (s.profile) {
         const res = await c.ConnectionManagerRequestService.sendRequest(
             s.profile, [{ role: 'user', content: prompt }], s.maxTokens,
-            { stream: false, extractData: true, includePreset: true });
+            { stream: false, extractData: true, includePreset: true }, thinkingOverride(c, s));
         return typeof res === 'string' ? res : res?.content ?? '';
     }
     const params = { prompt, responseLength: s.maxTokens, trimNames: false };
@@ -156,7 +184,7 @@ async function react(post, thread, mine) {
     renderFeed();
     try {
         const prompt = buildPrompt(REACTION_TEMPLATE, {
-            ...await getPromptContext(c, s), thread: describeThread(post), task: replyTask(MY_NAME, mine.text), slots: [], history: [], comments: 0,
+            ...boardContext(s), thread: describeThread(post), task: replyTask(MY_NAME, mine.text), slots: [], history: [], comments: 0,
         });
         const parsed = parseReaction(await request(prompt, s)).flatMap(cm => [cm, ...cm.replies])
             .filter(cm => cm.author.toLowerCase() !== MY_NAME).slice(0, 3);
@@ -188,41 +216,28 @@ async function generatePosts() {
         const s = { ...settings() };
         const { posts: oldPosts, history } = getData();
         const common = { ...await getPromptContext(c, s), comments: s.comments };
+        const slots = makeSlots(history, s.count, { user: s.userCount, rp: s.rpCount });
+        const prompt = buildPrompt(s.template || DEFAULT_TEMPLATE, { ...common, slots, history: history.slice(-PROMPT_HISTORY) });
+        const text = await request(prompt, s);
+        const parsed = parsePosts(text);
+        if (!parsed.length) {
+            console.warn('[DK Spotted] 글을 찾지 못한 응답:', text);
+            throw new Error('AI 응답에서 글을 찾지 못했어요. 최대 토큰을 늘리거나 다른 모델을 써 보세요. 원문은 브라우저 콘솔(F12)에 있어요.');
+        }
+        // 비용을 아끼려고 중복으로 버린 자리는 다시 요청하지 않는다.
         const accepted = [];
-        const rejected = [];
-        let slots = makeSlots(history, s.count, { user: s.userCount, rp: s.rpCount });
-
-        // 중복이나 누락으로 모자라면 빈 자리만 한 번 더 요청한다.
-        for (let round = 0; round < 2 && slots.length; round++) {
-            const known = [...history, ...accepted, ...rejected];
-            let parsed;
-            try {
-                const text = await request(buildPrompt(s.template || DEFAULT_TEMPLATE, {
-                    ...common, slots, history: known.slice(-PROMPT_HISTORY),
-                }), s);
-                parsed = parsePosts(text);
-                if (!parsed.length) console.warn('[DK Spotted] 글을 찾지 못한 응답:', text);
-            } catch (e) {
-                if (!accepted.length) throw e;
-                console.warn('[DK Spotted] 보충 요청 실패', e);
-                break;
+        let dropped = 0;
+        const filled = new Set();
+        for (const p of parsed) {
+            const i = p.n - 1;
+            if (!slots[i] || filled.has(i)) continue;
+            filled.add(i);
+            if (isDuplicate(p, [...history, ...oldPosts, ...accepted])) {
+                dropped++;
+                continue;
             }
-            if (!parsed.length && !accepted.length) {
-                throw new Error('AI 응답에서 글을 찾지 못했어요. 최대 토큰을 늘리거나 다른 모델을 써 보세요. 원문은 브라우저 콘솔(F12)에 있어요.');
-            }
-            const filled = new Set();
-            for (const p of parsed) {
-                const i = p.n - 1;
-                if (!slots[i] || filled.has(i)) continue;
-                if (isDuplicate(p, [...history, ...oldPosts, ...accepted])) {
-                    rejected.push(p);
-                    continue;
-                }
-                filled.add(i);
-                const { n, ...post } = p;
-                accepted.push({ ...withActivity(post), ...slots[i], id: c.uuidv4() });
-            }
-            slots = slots.filter((_, i) => !filled.has(i));
+            const { n, ...post } = p;
+            accepted.push({ ...withActivity(post), ...slots[i], id: c.uuidv4() });
         }
 
         if (ctx().getCurrentChatId() !== chatId) {
@@ -237,8 +252,8 @@ async function generatePosts() {
         data.history = [...data.history, ...accepted.map(({ title, gist, topic, format, writer }) =>
             ({ title, gist, topic, format, writer }))].slice(-MAX_HISTORY);
         await ctx().saveMetadata();
-        const dropped = rejected.length ? ` (중복 ${rejected.length}개 걸러냄)` : '';
-        toastr.success(`새 글 ${accepted.length}개${dropped}`, s.board);
+        const note = dropped ? ` (중복 ${dropped}개 걸러냄)` : '';
+        toastr.success([`새 글 ${accepted.length}개${note}`, await describeUsage(prompt, text)].filter(Boolean).join(' · '), s.board);
     } catch (e) {
         console.error('[DK Spotted]', e);
         toastr.error(e?.message || String(e), 'DK Spotted');
@@ -587,6 +602,8 @@ async function openBoard() {
     feedEl = null;
 }
 
+let refreshSettings = () => {};
+
 function buildSettings() {
     const s = settings();
     const save = () => ctx().saveSettingsDebounced();
@@ -641,8 +658,36 @@ function buildSettings() {
     language.value = s.language;
     language.addEventListener('change', () => { settings().language = language.value; save(); });
 
-    const lorebook = row('항상 통째로 읽을 로어북', el('select', 'text_pole'));
-    lorebook.addEventListener('change', () => { settings().lorebook = lorebook.value; save(); });
+    const mode = row('로어북', el('select', 'text_pole'));
+    mode.append(new Option('자동: 이 채팅에 연결된 로어북', 'auto'), new Option('직접 고르기', 'pick'), new Option('사용 안 함', 'off'));
+    const books = el('div', 'rpc-books');
+    content.append(books);
+    const fillBooks = () => {
+        const now = settings();
+        mode.value = now.lorebookMode;
+        const names = [...new Set([...now.lorebooks, ...lorebookNames()])]; // 고른 것이 위로 온다
+        if (now.lorebookMode === 'pick') {
+            books.replaceChildren(...names.map(name => {
+                const label = el('label', 'checkbox_label');
+                const box = el('input');
+                box.type = 'checkbox';
+                box.checked = now.lorebooks.includes(name);
+                box.addEventListener('change', () => {
+                    const rest = settings().lorebooks.filter(n => n !== name);
+                    settings().lorebooks = box.checked ? [...rest, name] : rest;
+                    save();
+                });
+                label.append(box, el('span', '', name));
+                return label;
+            }));
+        } else {
+            const linked = activeLorebooks(ctx(), now);
+            books.replaceChildren(el('small', '', now.lorebookMode === 'off' ? ''
+                : linked.length ? `지금 읽는 로어북: ${linked.join(', ')}` : '이 채팅에 연결된 로어북이 없어요.'));
+        }
+    };
+    mode.addEventListener('change', () => { settings().lorebookMode = mode.value; save(); fillBooks(); });
+
     number('count', '한 번에 불러올 글 수', 1, 12);
     number('userCount', '그중 유저가 주인공인 글 수', 0, 12);
     number('rpCount', '그중 RP 사건을 다루는 글 수', 0, 12);
@@ -652,13 +697,7 @@ function buildSettings() {
 
     const select = row('연결 프로필', el('select', 'text_pole'));
     const fill = () => {
-        const names = lorebookNames();
-        const book = settings().lorebook;
-        lorebook.replaceChildren(new Option('자동 (이름에 DKU가 들어간 로어북)', 'auto'), new Option('사용 안 함', ''),
-            ...names.map(n => new Option(n, n)));
-        if (book && book !== 'auto' && !names.includes(book)) lorebook.append(new Option(`${book} (없음)`, book));
-        lorebook.value = book;
-
+        fillBooks();
         const profiles = ctx().extensionSettings.connectionManager?.profiles ?? [];
         select.replaceChildren(new Option('현재 연결 사용', ''), ...profiles.map(p => new Option(p.name, p.id)));
         const saved = settings().profile;
@@ -667,7 +706,16 @@ function buildSettings() {
     };
     fill();
     header.addEventListener('click', fill);
+    refreshSettings = fill;
     select.addEventListener('change', () => { settings().profile = select.value; save(); });
+
+    const think = el('label', 'checkbox_label');
+    const thinkBox = el('input');
+    thinkBox.type = 'checkbox';
+    thinkBox.checked = s.saveThinking;
+    thinkBox.addEventListener('change', () => { settings().saveThinking = thinkBox.checked; save(); });
+    think.append(thinkBox, el('span', '', '모델의 생각 줄이기 (구글 연결 프로필을 고른 경우)'));
+    content.append(think);
 
     const template = row('프롬프트', el('textarea', 'text_pole rpc-template'));
     template.value = s.template || DEFAULT_TEMPLATE;
@@ -705,7 +753,7 @@ function init() {
         callback: () => { openBoard(); return ''; },
         helpString: 'DK Spotted 게시판을 엽니다.',
     }));
-    c.eventSource.on(c.eventTypes.CHAT_CHANGED, () => { Object.assign(view, { postId: null, menu: false }); renderFeed(0); });
+    c.eventSource.on(c.eventTypes.CHAT_CHANGED, () => { Object.assign(view, { postId: null, menu: false }); renderFeed(0); refreshSettings(); });
 }
 
 const startup = ctx();

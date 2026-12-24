@@ -87,6 +87,7 @@
 .rpc-menu-icon { color: var(--SmartThemeQuoteColor); }
 .rpc-menu-icon svg { flex: none; width: 18px; height: 18px; }
 
+.rpc-books { max-height: 220px; margin-bottom: 8px; overflow-y: auto; overflow-wrap: anywhere; }
 .rpc-settings .menu_button { width: auto; white-space: nowrap; }
 .rpc-settings label:not(.checkbox_label) { display: block; margin-bottom: 6px; }
 .rpc-template { min-height: 260px; font-size: .85em; }
